@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 @file:OptIn(ExperimentalTime::class, CryptographyProviderApi::class, DelicateCryptographyApi::class)
 
 package one.wabbit.web.hibp
@@ -17,6 +19,14 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.ExperimentalTime
+import kotlin.time.Instant
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import one.wabbit.data.ConcurrentHashMap
@@ -27,16 +37,8 @@ import one.wabbit.web.common.Schedule
 import one.wabbit.web.common.Timeouts
 import one.wabbit.web.common.applyEtiquette
 import one.wabbit.web.common.applyTimeouts
+import one.wabbit.web.common.consumeRawBodyPrefixUtf8
 import one.wabbit.web.common.runWithRetry
-import one.wabbit.web.common.safeBodyPrefix
-import kotlin.coroutines.cancellation.CancellationException
-import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.ExperimentalTime
-import kotlin.time.Instant
 
 sealed class HibpError(message: String, cause: Throwable? = null) : Exception(message, cause) {
     class Http(val url: String, val status: Int, val bodySample: String?) :
@@ -50,7 +52,7 @@ sealed class HibpError(message: String, cause: Throwable? = null) : Exception(me
                     append(", body sample: ")
                     append(bodySample.take(256))
                 }
-            },
+            }
         )
 
     class Network(val url: String, cause: Throwable) :
@@ -63,7 +65,9 @@ sealed class HibpError(message: String, cause: Throwable? = null) : Exception(me
         HibpError("Malformed response body from $url: ${sample.take(256)}")
 
     class PasswordLeaked(val count: Int, val threshold: Int) :
-        HibpError("Password appears in a known data breach ($count occurrences, threshold=$threshold)")
+        HibpError(
+            "Password appears in a known data breach ($count occurrences, threshold=$threshold)"
+        )
 }
 
 typealias HibpRetryPolicy = RetryPolicy<HibpError>
@@ -85,18 +89,13 @@ interface HibpApi {
         }
     }
 
-    data class CacheKey(
-        val prefix: String,
-    ) {
+    data class CacheKey(val prefix: String) {
         init {
             require(prefix.length == 5) { "prefix must be 5 hex characters" }
         }
     }
 
-    data class CacheEntry(
-        val suffixCounts: Map<String, Int>,
-        val expiresAt: Instant,
-    )
+    data class CacheEntry(val suffixCounts: Map<String, Int>, val expiresAt: Instant)
 
     interface Cache {
         suspend fun get(key: CacheKey): CacheEntry?
@@ -106,30 +105,39 @@ interface HibpApi {
         suspend fun remove(key: CacheKey)
 
         companion object {
-            fun inMemory(): Cache = object : Cache {
-                private val map = ConcurrentHashMap<CacheKey, CacheEntry>()
+            fun inMemory(): Cache =
+                object : Cache {
+                    private val map = ConcurrentHashMap<CacheKey, CacheEntry>()
 
-                override suspend fun get(key: CacheKey): CacheEntry? = map[key]
+                    override suspend fun get(key: CacheKey): CacheEntry? = map[key]
 
-                override suspend fun put(key: CacheKey, entry: CacheEntry) {
-                    map.put(key, entry)
+                    override suspend fun put(key: CacheKey, entry: CacheEntry) {
+                        map.put(key, entry)
+                    }
+
+                    override suspend fun remove(key: CacheKey) {
+                        map.remove(key)
+                    }
                 }
-
-                override suspend fun remove(key: CacheKey) {
-                    map.remove(key)
-                }
-            }
         }
     }
 
     suspend fun leakCount(password: CharArray, zeroOutPassword: Boolean = false): Int
 
-    suspend fun isLeaked(password: CharArray, k: Int = 1, zeroOutPassword: Boolean = false): Boolean {
+    suspend fun isLeaked(
+        password: CharArray,
+        k: Int = 1,
+        zeroOutPassword: Boolean = false,
+    ): Boolean {
         require(k >= 1) { "k must be at least 1" }
         return leakCount(password, zeroOutPassword) >= k
     }
 
-    suspend fun enforceNotLeaked(password: CharArray, k: Int = 1, zeroOutPassword: Boolean = false) {
+    suspend fun enforceNotLeaked(
+        password: CharArray,
+        k: Int = 1,
+        zeroOutPassword: Boolean = false,
+    ) {
         require(k >= 1) { "k must be at least 1" }
         val count = leakCount(password, zeroOutPassword)
         if (count >= k) {
@@ -262,7 +270,7 @@ class KtorHibpApi(
             else -> {
                 val sample =
                     try {
-                        response.safeBodyPrefix(2048)
+                        response.consumeRawBodyPrefixUtf8(2048)
                     } catch (t: Throwable) {
                         "<failed to read body prefix: ${t::class.simpleName}: ${t.message}>"
                     }
@@ -380,7 +388,6 @@ private fun ByteArray.toHexUpper(): String {
     return hexChars.concatToString()
 }
 
-private fun Char.isHexDigit(): Boolean =
-    this in '0'..'9' || this in 'A'..'F' || this in 'a'..'f'
+private fun Char.isHexDigit(): Boolean = this in '0'..'9' || this in 'A'..'F' || this in 'a'..'f'
 
 private val HEX = "0123456789ABCDEF".toCharArray()
